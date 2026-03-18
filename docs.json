@@ -16,19 +16,23 @@
           {
             "group": "Getting started",
             "pages": ["index", "quickstart"]
+          },
+          {
+            "group": "Database",
+            "pages": ["database-workflow"]
           }
         ]
       },
       {
         "tab": "API Reference",
-        "openapi": "https://api.stg.atlas.clickazo.com/api/docs/swagger-json"
+        "openapi": "https://api.dev.atlas.clickazo.com/api/docs/swagger-json"
       }
     ],
     "global": {
       "anchors": [
         {
           "anchor": "API Playground",
-          "href": "https://api.stg.atlas.clickazo.com/api/docs",
+          "href": "https://api.dev.atlas.clickazo.com/api/docs",
           "icon": "play"
         }
       ]

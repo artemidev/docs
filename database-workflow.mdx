@@ -1,0 +1,563 @@
+---
+title: "Database Workflow"
+description: "Complete guide for managing multi-tenant database schemas, migrations, seeds, and tenant lifecycle using drizzle-multitenant CLI"
+---
+
+## Overview
+
+Atlas uses a **schema-per-tenant** isolation strategy powered by `drizzle-multitenant`. Each tenant gets its own PostgreSQL schema (`tenant_{id}`), while shared data (plans, tenants registry) lives in the `public` schema.
+
+There are two types of schemas:
+
+| Type | Location | PostgreSQL Schema | Example Tables |
+|------|----------|-------------------|----------------|
+| **Shared** | `src/db/schemas/shared.ts` | `public` | `tenants`, `plans` |
+| **Tenant** | `src/db/schemas/tenant.ts` | `tenant_{id}` | `users`, `courses` |
+
+---
+
+## New Developer Setup
+
+Follow these steps when setting up the project for the first time.
+
+### 1. Install dependencies
+
+```bash
+pnpm install
+```
+
+### 2. Configure environment
+
+Ensure your `.env.development` (or `.env`) has a valid `DATABASE_URL`:
+
+```env
+DATABASE_URL=postgresql://user:password@localhost:5432/atlas
+```
+
+### 3. Verify configuration
+
+Run the doctor command to validate your setup:
+
+```bash
+npx drizzle-multitenant doctor -c src/db/tenant.config.ts
+```
+
+This checks:
+- Configuration file validity
+- Database connection and version
+- Migrations folder existence
+- Schema isolation strategy
+- Pool configuration
+
+### 4. Apply shared migrations
+
+Shared migrations create tables in the `public` schema (tenants, plans, etc.):
+
+```bash
+npx drizzle-multitenant migrate:shared -c src/db/tenant.config.ts
+```
+
+### 5. Seed shared data
+
+Populate shared tables with initial data (plans, default roles, etc.):
+
+```bash
+npx drizzle-multitenant seed-shared --file=seeds/shared/initial.ts -c src/db/tenant.config.ts
+```
+
+### 6. Create your first tenant
+
+```bash
+npx drizzle-multitenant tenant:create --id=demo -c src/db/tenant.config.ts
+```
+
+This creates the `tenant_demo` PostgreSQL schema and applies all pending tenant migrations.
+
+### 7. Seed tenant data
+
+```bash
+npx drizzle-multitenant seed --file=seeds/tenant/initial.ts --tenant=demo -c src/db/tenant.config.ts
+```
+
+### 8. Check migration status
+
+Verify everything is up to date:
+
+```bash
+npx drizzle-multitenant status -c src/db/tenant.config.ts
+```
+
+<Tip>
+You can run `npx drizzle-multitenant` with no arguments to launch an **interactive mode** that guides you through available commands.
+</Tip>
+
+---
+
+## Daily Workflow
+
+### Checking status
+
+Always check migration status before starting work:
+
+```bash
+npx drizzle-multitenant status -c src/db/tenant.config.ts
+```
+
+The output shows each tenant, how many migrations are applied, how many are pending, and the overall status (`up-to-date` or `behind`).
+
+### Applying pending migrations
+
+If there are pending migrations (e.g., a teammate added one):
+
+```bash
+# Apply to all tenants at once
+npx drizzle-multitenant migrate --all -c src/db/tenant.config.ts
+
+# Apply shared migrations too
+npx drizzle-multitenant migrate:shared -c src/db/tenant.config.ts
+```
+
+---
+
+## Creating a New Table
+
+This is the most common workflow. Let's walk through adding an `enrollments` table to the tenant schema.
+
+### Step 1: Define the schema in Drizzle
+
+Edit `src/db/schemas/tenant.ts` and add your new table:
+
+```typescript
+export const enrollments = pgTable('enrollments', {
+  id: uuid('id').primaryKey().defaultRandom(),
+  userId: uuid('user_id').notNull().references(() => users.id),
+  courseId: varchar('course_id', { length: 16 }).notNull().references(() => courses.id),
+  status: varchar('status', { length: 20 }).notNull().default('active'),
+  enrolledAt: lxtimestamp('enrolled_at', { withTimezone: true })
+    .default(sql`now()`)
+    .notNull(),
+});
+```
+
+### Step 2: Generate a migration
+
+```bash
+npx drizzle-multitenant generate --name=add-enrollments -c src/db/tenant.config.ts
+```
+
+This creates a numbered SQL file (e.g., `0002_add_enrollments.sql`) in the tenant migrations folder.
+
+### Step 3: Write the migration SQL
+
+Open the generated file and write the SQL:
+
+```sql
+CREATE TABLE IF NOT EXISTS enrollments (
+  id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+  user_id UUID NOT NULL REFERENCES users(id),
+  course_id VARCHAR(16) NOT NULL REFERENCES courses(id),
+  status VARCHAR(20) NOT NULL DEFAULT 'active',
+  enrolled_at TIMESTAMPTZ NOT NULL DEFAULT now()
+);
+```
+
+### Step 4: Preview with dry run
+
+```bash
+npx drizzle-multitenant migrate --all --dry-run -c src/db/tenant.config.ts
+```
+
+This shows what would be applied without actually executing anything.
+
+### Step 5: Apply the migration
+
+```bash
+npx drizzle-multitenant migrate --all -c src/db/tenant.config.ts
+```
+
+This applies the migration to **every tenant schema** concurrently.
+
+### Step 6: Verify
+
+```bash
+npx drizzle-multitenant status -c src/db/tenant.config.ts
+```
+
+<Note>
+For **shared tables** (e.g., adding a `features` table to the public schema), use the same flow but with the shared variants:
+- Define in `src/db/schemas/shared.ts`
+- `generate:shared --name=add-features`
+- `migrate:shared`
+</Note>
+
+---
+
+## Adding a Shared Table
+
+For tables that live in the `public` schema (not per-tenant):
+
+```bash
+# 1. Define schema in src/db/schemas/shared.ts
+
+# 2. Generate shared migration
+npx drizzle-multitenant generate:shared --name=add-features -c src/db/tenant.config.ts
+
+# 3. Write the SQL in the generated file
+
+# 4. Apply
+npx drizzle-multitenant migrate:shared -c src/db/tenant.config.ts
+```
+
+---
+
+## Tenant Lifecycle
+
+### Creating a tenant
+
+```bash
+npx drizzle-multitenant tenant:create --id=acme -c src/db/tenant.config.ts
+```
+
+This:
+1. Creates a new PostgreSQL schema named `tenant_acme`
+2. Applies all existing tenant migrations to it
+3. The tenant is ready to use immediately
+
+To create a tenant **without** applying migrations (e.g., for manual control):
+
+```bash
+npx drizzle-multitenant tenant:create --id=acme --no-migrate -c src/db/tenant.config.ts
+```
+
+### Cloning a tenant
+
+Copy one tenant's schema (and optionally data) to a new tenant:
+
+```bash
+# Schema only (structure)
+npx drizzle-multitenant tenant:clone --from=production --to=staging -c src/db/tenant.config.ts
+
+# With data
+npx drizzle-multitenant tenant:clone --from=production --to=staging --include-data -c src/db/tenant.config.ts
+
+# With anonymized data (for dev/staging environments)
+npx drizzle-multitenant tenant:clone --from=production --to=staging --include-data --anonymize -c src/db/tenant.config.ts
+```
+
+### Dropping a tenant
+
+<Warning>
+This is a **destructive** operation. It drops the entire PostgreSQL schema and all its data.
+</Warning>
+
+```bash
+# Interactive confirmation (must type tenant ID)
+npx drizzle-multitenant tenant:drop --id=acme -c src/db/tenant.config.ts
+
+# Skip confirmation (use with caution)
+npx drizzle-multitenant tenant:drop --id=acme --force -c src/db/tenant.config.ts
+```
+
+---
+
+## Seeds
+
+Seeds populate tables with initial or demo data. There are separate seed files for shared and tenant schemas.
+
+### Seed file format
+
+**Tenant seed** (`seeds/tenant/initial.ts`):
+
+```typescript
+import type { SeedFunction } from 'drizzle-multitenant';
+
+export const seed: SeedFunction = async (db, tenantId) => {
+  await db.insert(users).values([
+    { email: 'admin@example.com', name: 'Admin', role: 'admin' },
+  ]);
+};
+```
+
+**Shared seed** (`seeds/shared/initial.ts`):
+
+```typescript
+import type { SharedSeedFunction } from 'drizzle-multitenant';
+
+export const seed: SharedSeedFunction = async (db) => {
+  await db.insert(plans).values([
+    { name: 'Free', price: 0, maxUsers: 5 },
+    { name: 'Pro', price: 2900, maxUsers: 100 },
+  ]).onConflictDoNothing();
+};
+```
+
+### Running seeds
+
+```bash
+# Seed shared schema
+npx drizzle-multitenant seed-shared --file=seeds/shared/initial.ts -c src/db/tenant.config.ts
+
+# Seed a specific tenant
+npx drizzle-multitenant seed --file=seeds/tenant/initial.ts --tenant=demo -c src/db/tenant.config.ts
+
+# Seed all tenants
+npx drizzle-multitenant seed --file=seeds/tenant/initial.ts --all -c src/db/tenant.config.ts
+
+# Seed everything (shared first, then all tenants)
+npx drizzle-multitenant seed-all \
+  --shared-file=seeds/shared/initial.ts \
+  --tenant-file=seeds/tenant/initial.ts \
+  -c src/db/tenant.config.ts
+```
+
+### Scaffolding a seed file
+
+```bash
+npx drizzle-multitenant scaffold:seed initial --type=tenant
+npx drizzle-multitenant scaffold:seed plans --type=shared --table=plans
+```
+
+---
+
+## Scaffolding
+
+Generate boilerplate files quickly:
+
+### Schema files
+
+```bash
+# Tenant schema with timestamps and UUID PK
+npx drizzle-multitenant scaffold:schema orders
+
+# Shared schema
+npx drizzle-multitenant scaffold:schema features --type=shared
+
+# With soft delete support
+npx drizzle-multitenant scaffold:schema orders --soft-delete
+
+# Without timestamps
+npx drizzle-multitenant scaffold:schema logs --no-timestamps
+```
+
+### Migration files
+
+```bash
+# Blank migration
+npx drizzle-multitenant scaffold:migration add-orders
+
+# From template
+npx drizzle-multitenant scaffold:migration add-orders --template=create-table
+npx drizzle-multitenant scaffold:migration add-user-index --template=add-index
+npx drizzle-multitenant scaffold:migration add-enrollment-fk --template=add-foreign-key
+```
+
+Available templates: `create-table`, `add-column`, `add-index`, `add-foreign-key`, `blank`.
+
+---
+
+## Schema Validation (Lint)
+
+Validate your schemas against configurable rules:
+
+```bash
+npx drizzle-multitenant lint -c src/db/tenant.config.ts
+```
+
+### Available rules
+
+| Rule | Description |
+|------|-------------|
+| `table-naming` | Enforce snake_case table names |
+| `column-naming` | Enforce snake_case column names |
+| `require-primary-key` | Every table must have a primary key |
+| `prefer-uuid-pk` | Prefer UUID over serial/integer PKs |
+| `require-timestamps` | Require `created_at` / `updated_at` columns |
+| `index-foreign-keys` | Foreign keys should have indexes |
+| `no-cascade-delete` | Warn about CASCADE DELETE |
+| `require-soft-delete` | Require a soft delete column |
+
+### Filtering rules
+
+```bash
+# Only run specific rules
+npx drizzle-multitenant lint --rule require-primary-key prefer-uuid-pk
+
+# Exclude specific rules
+npx drizzle-multitenant lint --ignore-rule require-timestamps
+
+# GitHub Actions compatible output
+npx drizzle-multitenant lint --format=github
+```
+
+---
+
+## Detecting Schema Drift
+
+Check if tenant schemas have diverged from each other:
+
+```bash
+# Compare all tenants against the first one
+npx drizzle-multitenant diff -c src/db/tenant.config.ts
+
+# Compare against a specific reference tenant
+npx drizzle-multitenant diff --reference=main-tenant -c src/db/tenant.config.ts
+
+# Compare a specific tenant
+npx drizzle-multitenant diff --tenant=suspect-tenant --reference=main-tenant -c src/db/tenant.config.ts
+```
+
+---
+
+## Migration Sync
+
+Fix divergences between migration files on disk and what the database thinks has been applied:
+
+```bash
+# Check sync status (read-only)
+npx drizzle-multitenant sync --status -c src/db/tenant.config.ts
+
+# Mark missing migrations as applied (e.g., after manual SQL execution)
+npx drizzle-multitenant sync --mark-missing -c src/db/tenant.config.ts
+
+# Clean orphan records (migrations tracked in DB but file deleted)
+npx drizzle-multitenant sync --clean-orphans -c src/db/tenant.config.ts
+```
+
+---
+
+## Export & Diagrams
+
+### Mermaid ERD
+
+Generate an entity-relationship diagram:
+
+```bash
+npx drizzle-multitenant export --format=mermaid -c src/db/tenant.config.ts
+npx drizzle-multitenant export --format=mermaid -o docs/erd.md -c src/db/tenant.config.ts
+```
+
+### TypeScript types
+
+```bash
+npx drizzle-multitenant export --format=typescript -o types.d.ts -c src/db/tenant.config.ts
+npx drizzle-multitenant export --format=typescript --include-zod -c src/db/tenant.config.ts
+```
+
+### JSON Schema
+
+```bash
+npx drizzle-multitenant export --format=json --json-schema -c src/db/tenant.config.ts
+```
+
+---
+
+## Monitoring
+
+### Pool metrics
+
+```bash
+# Current metrics
+npx drizzle-multitenant metrics -c src/db/tenant.config.ts
+
+# With health check
+npx drizzle-multitenant metrics --health -c src/db/tenant.config.ts
+
+# Watch mode (refreshes every 5s)
+npx drizzle-multitenant metrics --watch -c src/db/tenant.config.ts
+
+# Prometheus format
+npx drizzle-multitenant metrics --prometheus -c src/db/tenant.config.ts
+```
+
+---
+
+## Command Reference
+
+### Quick reference table
+
+| Command | Description |
+|---------|-------------|
+| `doctor` | Validate configuration and environment |
+| `status` | Show migration status for all tenants |
+| `generate --name=X` | Create a new tenant migration file |
+| `generate:shared --name=X` | Create a new shared migration file |
+| `migrate --all` | Apply pending tenant migrations to all tenants |
+| `migrate --tenant=X` | Apply pending migrations to one tenant |
+| `migrate:shared` | Apply pending shared migrations |
+| `tenant:create --id=X` | Create a new tenant schema + apply migrations |
+| `tenant:drop --id=X` | Drop a tenant schema (destructive) |
+| `tenant:clone --from=X --to=Y` | Clone a tenant schema |
+| `seed --file=X --all` | Seed all tenants |
+| `seed-shared --file=X` | Seed shared schema |
+| `seed-all` | Seed shared + all tenants |
+| `scaffold:schema X` | Generate a schema file |
+| `scaffold:seed X` | Generate a seed file |
+| `scaffold:migration X` | Generate a migration file |
+| `lint` | Validate schemas against rules |
+| `diff` | Detect schema drift between tenants |
+| `sync --status` | Check migration file/DB sync |
+| `export --format=X` | Export schemas (json, typescript, mermaid) |
+| `metrics` | Show pool and connection metrics |
+
+### Global options
+
+All commands accept:
+
+| Option | Description |
+|--------|-------------|
+| `-c, --config <path>` | Path to config file (`src/db/tenant.config.ts`) |
+| `--json` | Machine-readable JSON output |
+| `-v, --verbose` | Verbose output |
+| `-q, --quiet` | Only show errors |
+| `--no-color` | Disable colored output |
+
+### Common flags
+
+| Flag | Available on | Description |
+|------|-------------|-------------|
+| `--dry-run` | `migrate`, `migrate:shared`, `sync`, `import` | Preview without executing |
+| `--concurrency <n>` | `migrate`, `seed`, `diff`, `sync` | Parallel operations (default: 10) |
+| `--mark-applied` | `migrate`, `migrate:shared` | Mark as applied without executing SQL |
+
+---
+
+## Common Scenarios
+
+### A teammate added a new migration
+
+```bash
+git pull
+npx drizzle-multitenant status -c src/db/tenant.config.ts
+npx drizzle-multitenant migrate --all -c src/db/tenant.config.ts
+npx drizzle-multitenant migrate:shared -c src/db/tenant.config.ts  # if shared changed
+```
+
+### Onboarding a new client (tenant)
+
+```bash
+npx drizzle-multitenant tenant:create --id=newclient -c src/db/tenant.config.ts
+npx drizzle-multitenant seed --file=seeds/tenant/initial.ts --tenant=newclient -c src/db/tenant.config.ts
+```
+
+### Creating a staging copy of production
+
+```bash
+npx drizzle-multitenant tenant:clone --from=prod-client --to=staging-client --include-data --anonymize -c src/db/tenant.config.ts
+```
+
+### Resetting a development tenant
+
+```bash
+npx drizzle-multitenant tenant:drop --id=dev --force -c src/db/tenant.config.ts
+npx drizzle-multitenant tenant:create --id=dev -c src/db/tenant.config.ts
+npx drizzle-multitenant seed --file=seeds/tenant/initial.ts --tenant=dev -c src/db/tenant.config.ts
+```
+
+### CI/CD pipeline
+
+```bash
+npx drizzle-multitenant doctor -c src/db/tenant.config.ts
+npx drizzle-multitenant lint -c src/db/tenant.config.ts --format=github
+npx drizzle-multitenant migrate:shared -c src/db/tenant.config.ts
+npx drizzle-multitenant migrate --all -c src/db/tenant.config.ts
+```
